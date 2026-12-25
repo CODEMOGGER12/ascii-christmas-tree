@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Merry Christmas</title>
+<meta name="description" content="An ASCII Christmas tree that builds itself.">
+<meta name="theme-color" content="#0a0b0d">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 1l3 5H9.500l3 4H10l3 4H3l3-4H3.500l3-4H5z' fill='%234c9a45'/></svg>">
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0b0d; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  canvas:focus-visible { outline: 2px solid #e8cf7a; outline-offset: -4px; }
+  /* The greeting is drawn in the canvas; this copy is for screen readers and for browsers without WebGL 2. */
+  h1 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .no-gl canvas { display: none; }
+  .no-gl h1 { position: fixed; inset: 0; width: auto; height: auto; clip-path: none; display: grid; place-items: center;
+    color: #f3e6c0; font: italic 700 clamp(2rem, 9vw, 6rem) Georgia, serif; }
+</style>
+</head>
+<body>
+<h1>Merry Christmas</h1>
+<canvas id="c" role="button" tabindex="0" aria-label="ASCII Christmas tree. Press to replay the animation."></canvas>
+
+<!-- Pass 1: the 3D scene, one pixel per character cell. rgb = colour, a = glyph index. -->
+<script type="x-shader" id="scene-fs">#version 300 es
+precision highp float;
+uniform vec2 uGrid, uView;
+uniform float uCy, uT, uRot;
+uniform float uWave, uTrunk, uRingY, uRingArc, uCut, uGar, uText;
+uniform vec4 uGift[5];    // x, z, facing angle, size
+uniform vec3 uStar;      // cell x, cell y, size
+uniform vec4 uSeg[20];   // reindeer line segments, in view-plane units
+uniform float uDeer;
+uniform sampler2D uWords;
+out vec4 o;
+
+const float PI = 3.14159265, TAU = 6.2831853;
+const float PITCH = .275, D = 17.;
+const float Y0 = .66, Y1 = 3.56, TIERS = 6.;
+const vec3 L = vec3(-.88, .38, .28);
+
+// Glyph indices, matching GLYPHS in the script below.
+const float SP=0., DOT=1., COL=2., DASH=3., EQ=4., PLUS=5., X=6., o_=7., O_=8., ZERO=9., EIGHT=10., HASH=11., PCT=12., FS=13., BS=14., BAR=15., SEMI=16.;
+
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+vec3 rainbow(float x) { return .5 + .5 * cos(TAU * (x + vec3(0., .33, .67))); }
+mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+/* ---------- tree ---------- */
+float env(float h) { return 1.3 * pow(max(1. - h, 0.), .9) + .03; }
+float tier(float h, float th) {
+  float hh = h + .016 * sin(th * 2. + 1.) + .010 * sin(th * 5. + h * 9.);
+  return TIERS * pow(max(hh, 0.), 1.18);
+}
+float strand(float h, float th) {            // rainbow garland: 1 on the strand, 0 off it
+  float f = abs(fract(th / TAU + (1. - h) * 5.5) - .5);
+  return smoothstep(.17, .10, f) * step(1. - uGar, h);
+}
+float skirt(float h, float th) {             // foliage radius
+  float f = fract(tier(h, th));
+  float q = f < .2 ? mix(.56, 1., sin(f / .2 * PI * .5)) : mix(1., .54, pow((f - .2) / .8, .95));
+  float e = env(h);
+  return e * q + e * .035 * sin(th * 13. + h * 40.) * sin(h * 61. - th * 7.) + .08 * strand(h, th);
+}
+
+vec3 giftSize(int i) { return i==0?vec3(.27,.27,.27): i==1?vec3(.17,.18,.17): i==2?vec3(.20,.21,.20): i==3?vec3(.27,.17,.22): vec3(.18,.36,.18); }
+vec3 giftColor(int i) { return i==0?vec3(.90,.20,.17): i==1?vec3(.95,.70,.16): i==2?vec3(.88,.25,.50): i==3?vec3(.25,.80,.40): vec3(.28,.45,.88); }
+vec3 giftLocal(vec3 p, int i, out float s) { // world -> gift space
+  s = max(uGift[i].w, .001);
+  p.xz = rot(uGift[i].z) * (p.xz - uGift[i].xy);
+  p.y -= (1. - min(s, 1.)) * .6;
+  return p / s;
+}
+float box(vec3 p, vec3 b) { vec3 q = abs(p) - b; return length(max(q, 0.)) + min(max(q.x, max(q.y, q.z)), 0.); }
+
+float ringRadius() { float h = clamp((uRingY - Y0) / (Y1 - Y0), 0., 1.); return env(h) + .34 + .5 * smoothstep(1.1, .3, uRingY); }
+
+vec2 map(vec3 p) {                           // x = distance, y = material
+  float r = length(p.xz), th = atan(p.x, p.z) - uRot;
+  float h = (p.y - Y0) / (Y1 - Y0), hc = clamp(h, 0., 1.);
+  vec2 d = vec2(1e3, 0.);
+
+  float leaf = (r - skirt(hc, th)) * .5;
+  leaf = max(leaf, max(Y0 - p.y, p.y - Y1));
+  leaf = max(leaf, p.y - uCut - .07 * sin(th * 9.) * sin(th * 4. + 1.));
+  if (uCut > Y0) d = vec2(leaf, 1.);
+
+  float trunk = max(r - .15 - .05 * smoothstep(.2, 0., p.y), max(-p.y, p.y - uTrunk));
+  if (trunk < d.x) d = vec2(trunk, 2.);
+
+  if (uCut > Y0) {                           // one bauble per angular slot on each tier rim
+    float i = clamp(floor(tier(hc, th) + .4), 0., 5.);
+    float hi = pow(i / TIERS, 1. / 1.18) + .004, slot = TAU / (8. - i);
+    float a = th - i * 1.7; a -= (floor(a / slot) + .5) * slot;
+    float R = env(hi) * 1.01, yi = Y0 + hi * (Y1 - Y0);
+    float b = length(vec3(r * sin(a), p.y - yi, r * cos(a) - R)) - .062 * smoothstep(yi, yi + .4, uCut);
+    if (b < d.x) d = vec2(b, 3.);
+  }
+
+  if (uRingArc > 0.) {                       // scanning ring, drawn on as an arc
+    float R = ringRadius();
+    vec2 q = vec2(r - R, (p.y - uRingY) * 1.2);
+    float g = length(q) - .065;
+    float a = mod(atan(-p.x, -p.z), TAU);
+    if (uRingArc < 1.) g = max(g, (a - uRingArc * TAU) * r * .7);
+    if (g < d.x) d = vec2(g, 4.);
+  }
+
+  if (p.y < 1.3) for (int i = 0; i < 5; i++) {
+    if (uGift[i].w <= 0.) continue;
+    float s; vec3 q = giftLocal(p, i, s), b = giftSize(i);
+    float g = box(q - vec3(0., b.y, 0.), b);
+    vec3 w = q - vec3(0., b.y * 2. + .04, 0.); w.x = abs(w.x) - .075;
+    g = min(g, length(w * vec3(1., 1.3, 1.3)) - .07) * s;
+    if (g < d.x) d = vec2(g, 5. + float(i));
+  }
+  return d;
+}
+vec3 normal(vec3 p) {
+  vec2 e = vec2(.018, -.018);
+  return normalize(e.xyy * map(p + e.xyy).x + e.yyx * map(p + e.yyx).x + e.yxy * map(p + e.yxy).x + e.xxx * map(p + e.xxx).x);
+}
+
+float ramp(float v) { return v > .8 ? ZERO : v > .62 ? EIGHT : v > .46 ? O_ : v > .32 ? PCT : v > .18 ? X : v > .08 ? COL : SEMI; }
+
+/* ---------- magic circle on the ground ---------- */
+bool ground(vec3 p, float r, float fw, float rowZ, float colX, out vec3 col, out float g) {
+  float th = atan(p.x, p.z) + uT * .07;
+  col = vec3(.86, .73, .30); g = SP;
+  float rw = uWave * 3.6;                    // etching front
+  float front = exp(-abs(r - rw) * 5.) * step(uWave, 1.2);
+  if (r < rw && r < 3.12) {
+    float edge = max(.5 * fw, .04), thin = max(.5 * fw, .02);
+    float s = floor(th * 18. / TAU), la = fract(th * 18. / TAU);
+    if (abs(r - 3.02) < edge && fract(th * 54. / TAU) > .12) g = ZERO;
+    else if (abs(r - 2.82) < thin && fract(th * 36. / TAU + .3) > .2) g = EQ;
+    else if (r > 2.10 && r < 2.72 && la > .14) {
+      vec2 k = vec2(floor((la - .14) / .86 * 6.), floor((r - 2.10) / .155));
+      if (hash(k + s * vec2(7., 3.)) > .4) { g = PLUS; col = vec3(.60, .54, .31); }
+    }
+    else if (abs(r - 1.98) < thin || (abs(r - 1.80) < thin && fract(th * 24. / TAU) > .35)) g = EQ;
+    else if (abs(r - 1.02) < thin && fract(th * 12. / TAU) > .1) g = EQ;
+    else if (r > 1.15 && r < 1.68) {
+      float a = th - (floor(th / TAU * 6.) + .5) * TAU / 6.;
+      float w = th - a - uT * .07;
+      if (abs(r * sin(a)) < max(.5 * (abs(cos(w)) * colX + abs(sin(w)) * rowZ), .02)) g = EQ;
+    }
+    col = mix(col, vec3(1., .97, .80), front);
+    if (g == SP && front > .25 && fract(r * 9.) > .4) { g = DASH; col = vec3(.75, .72, .5) * front; }
+  }
+  for (int j = 0; j < 3; j++) {              // ripples running outwards
+    float rj = (uWave - float(j) * .13) * 5.2;
+    if (g == SP && rj > .2 && rj < 9. && abs(r - rj) < max(.7 * fw, .07)) {
+      g = DASH; col = vec3(.74, .76, .62) * (1. - rj / 9.) * (1. - float(j) * .22);
+    }
+  }
+  return g != SP;
+}
+
+float segment(vec2 p, vec4 s) { vec2 a = p - s.xy, b = s.zw - s.xy; return length(a - b * clamp(dot(a, b) / max(dot(b, b), 1e-5), 0., 1.)); }
+
+void main() {
+  vec2 cell = floor(gl_FragCoord.xy);
+  vec2 u = (gl_FragCoord.xy / uGrid - .5) * uView + vec2(0., uCy);
+  vec2 cw = uView / uGrid;                   // cell size in world units
+  float cp = cos(PITCH), sp = sin(PITCH);
+  vec3 f = vec3(0., -sp, -cp), ro = -f * D;
+  vec3 rd = normalize(vec3(u.x, u.y * cp, -u.y * sp) - ro);
+
+  // Ground first, because derivatives need uniform control flow.
+  float tg = rd.y < -1e-4 ? -ro.y / rd.y : 200.;
+  vec3 pg = ro + rd * min(tg, 60.);
+  float rg = length(pg.xz);
+  float fw = length(vec2(dFdx(rg), dFdy(rg)));
+
+  vec3 col = vec3(0.); float g = SP, depth = 60.;
+  vec3 gc; float gg;
+  if (tg < 60. && ground(pg, rg, fw, cw.y / sp, cw.x, gc, gg)) { col = gc; g = gg; depth = tg; }
+
+  // March the solid things inside a bounding sphere.
+  vec3 oc = ro - vec3(0., 1.6, 0.);
+  float b = dot(oc, rd), q = b * b - dot(oc, oc) + 2.75 * 2.75;
+  if (q > 0.) {
+    float t = -b - sqrt(q), end = -b + sqrt(q); vec2 m = vec2(1., 0.);
+    for (int i = 0; i < 90; i++) {
+      m = map(ro + rd * t);
+      if (m.x < .006 || t > end) break;
+      t += m.x;
+    }
+    if (m.x < .03 && t < end && t < tg + .02) {
+      vec3 p = ro + rd * t, n = normal(p);
+      float th = atan(p.x, p.z) - uRot, h = (p.y - Y0) / (Y1 - Y0);
+      vec3 radial = normalize(vec3(p.x, .35, p.z));
+      depth = t;
+      if (m.y < 1.5) {
+        float grain = hash(vec2(floor(th * 24.), floor(p.y * 21.)));
+        float k = fract(tier(clamp(h, 0., 1.), th));
+        float lit = smoothstep(-.12, 1., dot(normalize(n + 1.2 * radial), normalize(L)));
+        lit *= mix(.25, 1., smoothstep(0., .2, k)) * mix(1., .55, smoothstep(.72, 1., k));
+        lit = clamp(lit + (grain - .5) * .16, 0., 1.);
+        col = lit < .5 ? mix(vec3(.032, .094, .062), vec3(.17, .50, .19), lit * 2.) : mix(vec3(.17, .50, .19), vec3(.80, .90, .56), lit * 2. - 1.);
+        g = grain < .05 ? SEMI : ramp(lit);
+        float s = strand(clamp(h, 0., 1.), th);
+        if (s > .3) {
+          float along = (1. - h) * 5.5 + th / TAU;
+          float head = exp(-(h - 1. + uGar) * 26.) * step(uGar, 1.08);
+          float tw = .55 + .45 * sin(uT * 3. + grain * 40.);
+          vec3 light = rainbow(floor(th * 6.) * .061 + (1. - h) * 2.3 - uT * .05);
+          light = mix(light, vec3(1.), .12) * (.62 + .5 * tw);
+          col = mix(light, vec3(1., .96, .85), clamp(head, 0., .8));
+          g = grain > .5 ? ZERO : grain > .2 ? O_ : PLUS;
+        }
+        float hot = exp(-(uCut - p.y) * 7.) * step(uCut, Y1);
+        col += vec3(.10, .42, .16) * hot;
+      } else if (m.y < 2.5) {
+        float v = .35 + .5 * max(dot(n, normalize(L)), 0.);
+        col = vec3(.30, .18, .12) * v * 1.1; g = hash(floor(vec2(th * 6., p.y * 16.))) > .5 ? HASH : FS;
+      } else if (m.y < 3.5) {
+        float v = max(dot(n, normalize(L)), 0.);
+        col = vec3(.90, .12, .11) * (.55 + .6 * v); g = O_;
+        if (v > .86) { col = vec3(1., .86, .82); g = o_; }
+      } else if (m.y < 4.5) {
+        float a = atan(p.x, p.z) / TAU;
+        col = mix(rainbow(a * 2. + uT * .35), vec3(1., .97, .90), .52) * (.72 + .28 * sin(a * TAU * 3. - uT * 5.));
+        g = ZERO;
+      } else {
+        int i = int(m.y - 4.5); float s; vec3 l = giftLocal(p, i, s), b2 = giftSize(i);
+        bool bow = l.y > b2.y * 2. + .015;
+        float shade = .48 + .62 * max(dot(n, normalize(vec3(-.5, .75, .6))), 0.);
+        bool ribbon = bow || min(abs(l.x), abs(l.z)) < max(.035, cw.x * .8);
+        col = (ribbon ? vec3(1., .86, .45) : giftColor(i)) * shade;
+        g = ribbon ? (bow ? O_ : BAR) : (shade > .7 ? ZERO : FS);
+      }
+    }
+  }
+
+  // Dim after-images below the scanning ring.
+  if (uRingArc >= 1.) for (int j = 1; j < 4; j++) {
+    float y = uRingY - .13 * float(j), t = (y - ro.y) / rd.y;
+    if (rd.y > -1e-4 || t > depth) continue;
+    vec3 p = ro + rd * t; float r = length(p.xz);
+    if (abs(r - ringRadius() - .16 * float(j)) < .5 * cw.y / sp * abs(p.z / max(r, .01)) + .03 && hash(cell + floor(uT * 9.)) > .35) {
+      col = vec3(.52, .60, .50) / (.6 + .55 * float(j)); g = DOT; depth = t;
+    }
+  }
+
+  // Star, with a flare made of line glyphs.
+  if (uStar.z > 0.) {
+    vec2 d = cell - uStar.xy, a = abs(d);
+    float asp = cw.y / cw.x, tw = .82 + .18 * sin(uT * 2.3), len = uStar.z * tw;
+    vec3 gold = vec3(1., .84, .42);
+    if (length(vec2(d.x / asp, d.y)) < 1.9 * min(uStar.z, 1.)) { col = mix(gold, vec3(1., .97, .82), .55); g = ZERO; depth = 1.; }
+    else if (a.y < .5 && a.x < 15. * len) { col = gold * (1.05 - a.x / (17. * len)); g = DASH; depth = 1.; }
+    else if (a.x < .5 && a.y < 9. * len) { col = gold * (1.05 - a.y / (10. * len)); g = BAR; depth = 1.; }
+    else if (abs(a.x - a.y * asp) < .8 && a.y < 4.5 * len) { col = gold * .7; g = d.x * d.y > 0. ? FS : BS; depth = 1.; }
+  }
+
+  // Reindeer.
+  if (uDeer > 0. && abs(u.x) < .9 && abs(u.y - 1.75) < 1. && hash(cell + 3.) < uDeer) {
+    float best = 9.; float body = segment(u, uSeg[0]);
+    for (int i = 1; i < 20; i++) best = min(best, segment(u, uSeg[i]));
+    float w = max(cw.y * .56, .027);
+    col *= smoothstep(0., .20, min(best, max(body - .095, 0.)) - w) * .85 + .15;   // shade the tree behind it
+    if (best < w || abs(body - .095) < w * .8) { col = vec3(1., .95, .80); g = ZERO; depth = 1.; }
+    else if (body < .095) { col = vec3(.88, .80, .62); g = EQ; depth = 1.; }
+  }
+
+  // Greeting.
+  if (uText > 0.) {
+    float c = texelFetch(uWords, ivec2(cell.x, uGrid.y - 1. - cell.y), 0).r;
+    float x = u.x / min(uView.x, 7.4) + .5, wipe = uText * 1.25 - x + (hash(cell) - .5) * .12;
+    if (c > .2 && wipe > 0.) {
+      float sheen = exp(-pow((fract(uT * .16) * 2.2 - .6 - x + u.y * .06) * 9., 2.));
+      col = mix(vec3(.95, .74, .33), vec3(1., .95, .80), smoothstep(.3, .85, c));
+      col = mix(col, vec3(1.), max(sheen * .8, exp(-wipe * 16.)));
+      col *= .55 + .45 * smoothstep(.2, .6, c);
+      g = c > .72 ? ZERO : c > .5 ? O_ : c > .34 ? PLUS : COL; depth = .5;
+    }
+  }
+
+  o = vec4(clamp(col, 0., 1.), g / 255.);
+  gl_FragDepth = clamp(depth / 60., 0., 1.);
+}
+</script>
+
+<!-- Snow and sparks: single-cell points, depth-tested against the scene. -->
+<script type="x-shader" id="dust-vs">#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a;
+layout(location = 1) in float kind;
+uniform vec2 uView;
+uniform float uCy, uT, uRingY, uRingR, uRingArc, uStarOn;
+flat out vec4 c;
+const float PITCH = .275, D = 17., TAU = 6.2831853;
+void main() {
+  vec3 p; bool on = true;
+  if (kind < .5) {                           // snow
+    float H = uView.y + 7.;
+    p = vec3((a.x - .5) * (uView.x + 3.) + .3 * sin(uT * .35 + a.w * 40.), uCy - H * .5 + mod(a.y * H - uT * (.10 + .22 * a.w), H), (a.z - .5) * 14.);
+    c = vec4(vec3(.88, .92, 1.) * (.35 + .65 * a.w), a.w > .55 ? 5. : 1.);
+  } else if (kind < 1.5) {                   // sparks thrown up by the ring
+    float k = fract(uT * (.6 + a.y) + a.x), th = a.z * TAU, r = uRingR * (1. - .75 * k * a.w);
+    p = vec3(sin(th) * r, uRingY + k * .75, cos(th) * r);
+    on = uRingArc >= 1.; c = vec4(vec3(.95, .95, .85) * (1. - k), 1.);
+  } else {                                   // glitter around the star
+    float k = floor(uT * (1.2 + a.w * 2.) + a.x * 9.), s = fract(sin(k * 12.98 + a.y * 78.2) * 43758.5);
+    p = vec3((a.x - .5) * 1.1, 3.72 + (a.y - .5) * 1.3, .3);
+    on = uStarOn > 0. && s > .55; c = vec4(1., .90, .66, s > .8 ? 5. : 1.);
+  }
+  float cp = cos(PITCH), sp = sin(PITCH);
+  vec3 f = vec3(0., -sp, -cp), rel = p + f * D;
+  vec2 u = vec2(rel.x, dot(rel, vec3(0., cp, -sp))) * D / dot(rel, f);
+  gl_Position = on ? vec4((u - vec2(0., uCy)) / (uView * .5), length(rel) / 30. - 1., 1.) : vec4(2., 2., 2., 1.);
+  gl_PointSize = 1.;
+}
+</script>
+<script type="x-shader" id="dust-fs">#version 300 es
+precision highp float;
+flat in vec4 c; out vec4 o;
+void main() { o = vec4(c.rgb, c.a / 255.); }
+</script>
+
+<!-- Pass 2: soft light spilling from bright cells onto their neighbours. -->
+<script type="x-shader" id="halo-fs">#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+out vec4 o;
+void main() {
+  ivec2 cell = ivec2(gl_FragCoord.xy), top = textureSize(uScene, 0) - 1;
+  vec3 halo = vec3(0.);
+  for (int j = -2; j <= 2; j++) for (int i = -3; i <= 3; i++) {
+    vec4 n = texelFetch(uScene, clamp(cell + ivec2(i, j), ivec2(0), top), 0);
+    if (n.a > 0.) halo += n.rgb * n.rgb * exp(-float(i * i) * .22 - float(j * j) * .45);
+  }
+  o = vec4(halo * .1, 1.);
+}
+</script>
+
+<!-- Pass 3: turn every cell into a character. -->
+<script type="x-shader" id="glyph-fs">#version 300 es
+precision highp float;
+uniform sampler2D uScene, uHalo, uAtlas;
+uniform vec2 uCell, uGrid;
+out vec4 o;
+void main() {
+  ivec2 cell = ivec2(gl_FragCoord.xy / uCell);
+  ivec2 px = ivec2(mod(gl_FragCoord.xy, uCell));
+  vec4 s = texelFetch(uScene, cell, 0);
+  int g = int(s.a * 255. + .5);
+  float ink = texelFetch(uAtlas, ivec2(g * int(uCell.x) + px.x, int(uCell.y) - 1 - px.y), 0).a;
+  float y = gl_FragCoord.y / (uGrid.y * uCell.y);
+  vec3 bg = mix(vec3(.155, .150, .145), vec3(.036, .040, .048), smoothstep(0., .75, y));
+  bool solid = g > 5 && g != 15;
+  bg = mix(bg, s.rgb * .55, solid ? .42 : 0.) + texelFetch(uHalo, cell, 0).rgb * .2;
+  o = vec4(mix(bg, min(s.rgb * 1.08, 1.), ink), 1.);
+}
+</script>
+<script type="x-shader" id="quad-vs">#version 300 es
+void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0., 1.); }
+</script>
+
+<script>
+'use strict';
+const GLYPHS = ' .:-=+xoO08#%/\\|;';
+const WORDS = 'data:image/png;base64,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';   // "Merry Christmas" lettering, alpha mask
+const WORD_GAP = 0.4133;                           // x of the space, as a fraction of its width
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+const words = new Image();
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- timeline, in seconds ---------- */
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const span = (t, a, b) => clamp((t - a) / (b - a));
+const ease = x => x * x * (3 - 2 * x);
+const pop = x => x <= 0 ? 0 : x >= 1 ? 1 : 1 + 2.4 * Math.pow(x - 1, 3) + 1.4 * Math.pow(x - 1, 2);
+const SETTLED = 16;
+const GIFTS = [[.42, 1.62], [1.55, 1.72], [-.85, 1.62], [2.55, 1.45], [-2.1, 1.5]];   // angle, distance from trunk
+
+function timeline(t) {
+  const climb = span(t, 1.9, 5.3), rot = .3 * t - 3.35;
+  return {
+    wave: Math.max(0, t - .5),
+    trunk: .95 * ease(span(t, 1.0, 1.5)),
+    ringArc: t < 1.45 || t > 5.4 ? 0 : Math.max(.001, ease(span(t, 1.45, 1.95))),
+    ringY: .45 + 3.2 * climb,
+    cut: t < 1.9 ? 0 : climb >= 1 ? 9 : .45 + 3.2 * climb,
+    star: pop(span(t, 5.3, 5.9)),
+    garland: 1.12 * span(t, 5.9, 8.7),
+    gifts: GIFTS.flatMap(([angle, r], i) => {
+      const a = angle + rot;
+      return [Math.sin(a) * r, Math.cos(a) * r, i - a - .5, pop(span(t, 9.0 + i * .26, 9.45 + i * .26))];
+    }),
+    deer: span(t, 10.6, 11.2),
+    text: span(t, 11.5, 13.2),
+    rot,
+  };
+}
+
+/* ---------- reindeer: a stick figure mid-gallop ---------- */
+function reindeer(t, y) {
+  const s = [], bob = .03 * Math.sin(t * 6), cx = .02, cy = y + bob;
+  const line = (...p) => { for (let i = 0; i + 3 < p.length; i += 2) s.push([p[i], p[i + 1], p[i + 2], p[i + 3]]); };
+  const leg = (hx, hy, phase, bend) => {
+    const a = .62 * Math.sin(t * 6 + phase), k = a + bend * (.35 + .35 * Math.cos(t * 6 + phase));
+    const kx = hx + .2 * Math.sin(a), ky = hy - .2 * Math.cos(a);
+    line(hx, hy, kx, ky, kx + .22 * Math.sin(k), ky - .22 * Math.cos(k));
+  };
+  line(-.23, 0, .19, .02);                              // body axis, drawn as an outline
+  line(.24, .06, .29, .40, .47, .33);                   // neck, head
+  line(.21, .10, .24, .38);
+  line(.28, .42, .20, .56, .06, .66); line(.20, .56, .24, .70);  // antlers
+  line(.31, .42, .37, .55, .47, .66); line(.37, .55, .33, .68);
+  line(-.32, .05, -.41, .13);                           // tail
+  leg(.22, -.07, 0, -1); leg(.15, -.08, 2.2, -1);
+  leg(-.26, -.07, 3.4, -1); leg(-.19, -.08, 5.2, -1);
+  while (s.length < 20) s.push(s[1]);
+  return new Float32Array(s.slice(0, 20).flatMap(([a, b, c, d]) => [a + cx, b + cy, c + cx, d + cy]));
+}
+
+/* ---------- GL setup ---------- */
+const PITCH = .275, D = 17, SNOW = 760, SPARKS = 90, GLITTER = 34;
+let scene, dust, halo, glyph, sceneTex, sceneDepth, sceneFbo, haloTex, haloFbo, atlasTex, wordsTex, vao, view;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, id] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, document.getElementById(id).textContent);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(id + ': ' + gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name.replace('[0]', '')] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+function texture() {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const k of ['MIN_FILTER', 'MAG_FILTER']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.NEAREST);
+  for (const k of ['WRAP_S', 'WRAP_T']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.CLAMP_TO_EDGE);
+  return t;
+}
+function setup() {
+  scene = program('quad-vs', 'scene-fs');
+  dust = program('dust-vs', 'dust-fs');
+  halo = program('quad-vs', 'halo-fs');
+  glyph = program('quad-vs', 'glyph-fs');
+  sceneTex = texture(); haloTex = texture(); atlasTex = texture(); wordsTex = texture();
+  sceneDepth = gl.createRenderbuffer(); sceneFbo = gl.createFramebuffer(); haloFbo = gl.createFramebuffer();
+  const n = SNOW + SPARKS + GLITTER, data = new Float32Array(n * 5);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < 4; j++) data[i * 5 + j] = Math.random();
+    data[i * 5 + 4] = i < SNOW ? 0 : i < SNOW + SPARKS ? 1 : 2;
+  }
+  vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 20, 16);
+  gl.bindVertexArray(null);
+}
+
+/* ---------- layout ---------- */
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  const W = Math.max(1, Math.round(innerWidth * dpr)), H = Math.max(1, Math.round(innerHeight * dpr)), aspect = W / H;
+  const stacked = aspect < 1.05;
+  const viewH = Math.max(stacked ? 8.2 : 6.7, 6.7 / aspect), viewW = viewH * aspect;
+  const cy = stacked ? 2.75 : 2.12;                       // world height at the middle of the screen
+  const ch = Math.max(8, Math.round(H / viewH / 23)), cw = Math.max(5, Math.round(ch * .66));
+  const cols = Math.ceil(W / cw), rows = Math.ceil(H / ch);
+  canvas.width = W; canvas.height = H;
+  view = { W, H, cw, ch, cols, rows, viewW: viewW * cols * cw / W, viewH: viewH * rows * ch / H, cy };
+
+  // Characters, one per cell, drawn at exact device pixels.
+  const a = makeCanvas(cw * GLYPHS.length, ch), x = a.getContext('2d');
+  x.font = `700 ${(cw / .6).toFixed(2)}px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+  x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff';
+  [...GLYPHS].forEach((c, i) => {
+    x.save(); x.beginPath(); x.rect(i * cw, 0, cw, ch); x.clip();
+    x.fillText(c, (i + .5) * cw, ch * .53); x.restore();
+  });
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+
+  // The greeting, scaled so that one pixel is one cell.
+  const w = makeCanvas(cols, rows), k = w.getContext('2d');
+  k.fillStyle = '#000'; k.fillRect(0, 0, cols, rows);
+  k.imageSmoothingQuality = 'high';
+  const X = u => (u / view.viewW + .5) * cols, Y = u => (.5 - (u - cy) / view.viewH) * rows;
+  const put = (sx, sw, width, top) => {                   // world units
+    const height = width * words.height / (sw * words.width);
+    k.drawImage(words, sx * words.width, 0, sw * words.width, words.height, X(-width / 2), Y(top), X(width / 2) - X(-width / 2), Y(top - height) - Y(top));
+    return top - height;
+  };
+  if (stacked) {
+    const full = Math.min(5.6, viewW * .88), right = 1 - WORD_GAP;
+    const h = full * words.height / (right * words.width), bottom = 4.35;
+    put(0, WORD_GAP, full * WORD_GAP / right, bottom + h * 1.86);
+    put(WORD_GAP, right, full, bottom + h);
+  } else {
+    const width = Math.min(viewW * .9, 6.9);
+    put(0, 1, width, cy + viewH / 2 - .22);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, wordsTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, w);
+
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, sceneDepth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, cols, rows);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sceneDepth);
+  gl.bindTexture(gl.TEXTURE_2D, haloTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, haloFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, haloTex, 0);
+}
+function makeCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+/* ---------- frame ---------- */
+function project(y) {                                     // point on the tree's axis -> cell row
+  const u = y * Math.cos(PITCH) * D / (D - y * Math.sin(PITCH));
+  return ((u - view.cy) / view.viewH + .5) * view.rows;
+}
+function draw(t) {
+  const s = timeline(t), v = view, u = scene.u;
+  const h = clamp((s.ringY - .66) / 2.9);
+  const ringR = 1.3 * Math.pow(1 - h, .9) + .37 + .5 * ease(clamp((1.1 - s.ringY) / .8));
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.viewport(0, 0, v.cols, v.rows);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(scene.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, wordsTex);
+  gl.uniform1i(u.uWords, 0);
+  gl.uniform2f(u.uGrid, v.cols, v.rows); gl.uniform2f(u.uView, v.viewW, v.viewH);
+  gl.uniform1f(u.uCy, v.cy); gl.uniform1f(u.uT, t); gl.uniform1f(u.uRot, s.rot);
+  gl.uniform1f(u.uWave, s.wave); gl.uniform1f(u.uTrunk, s.trunk);
+  gl.uniform1f(u.uRingY, s.ringY); gl.uniform1f(u.uRingArc, s.ringArc);
+  gl.uniform1f(u.uCut, s.cut); gl.uniform1f(u.uGar, s.garland); gl.uniform1f(u.uText, s.text);
+  gl.uniform4fv(u.uGift, s.gifts);
+  gl.uniform3f(u.uStar, Math.floor(v.cols / 2), Math.round(project(3.66)), s.star);
+  gl.uniform1f(u.uDeer, s.deer); gl.uniform4fv(u.uSeg, reindeer(t, 1.72));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.useProgram(dust.p); gl.bindVertexArray(vao);
+  gl.uniform2f(dust.u.uView, v.viewW, v.viewH); gl.uniform1f(dust.u.uCy, v.cy); gl.uniform1f(dust.u.uT, t);
+  gl.uniform1f(dust.u.uRingY, s.ringY); gl.uniform1f(dust.u.uRingR, ringR);
+  gl.uniform1f(dust.u.uRingArc, s.ringArc); gl.uniform1f(dust.u.uStarOn, s.star);
+  gl.drawArrays(gl.POINTS, 0, SNOW + SPARKS + GLITTER);
+  gl.bindVertexArray(null);
+
+  gl.disable(gl.DEPTH_TEST);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, haloFbo);
+  gl.useProgram(halo.p); gl.uniform1i(halo.u.uScene, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, v.W, v.H);
+  gl.useProgram(glyph.p); gl.uniform1i(glyph.u.uScene, 0);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, haloTex); gl.uniform1i(glyph.u.uHalo, 2);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex); gl.uniform1i(glyph.u.uAtlas, 1);
+  gl.uniform2f(glyph.u.uCell, v.cw, v.ch); gl.uniform2f(glyph.u.uGrid, v.cols, v.rows);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.activeTexture(gl.TEXTURE0);
+}
+
+/* ---------- run ---------- */
+const still = new URLSearchParams(location.search).get('t');   // ?t=12 holds one moment
+let time = still !== null ? +still || 0 : reduced ? SETTLED : 0;
+let playing = still === null && !reduced, last = 0, dirty = true;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (gl.isContextLost()) return;
+  if (dirty) resize();
+  if (playing) time += Math.min((now - last) / 1000, .05);
+  if (playing || dirty) draw(time);
+  last = now; dirty = false;
+}
+function replay() { time = 0; playing = true; }
+
+async function main() {
+  if (!gl) { document.body.classList.add('no-gl'); return; }
+  words.src = WORDS;
+  await words.decode();
+  setup();
+  addEventListener('resize', () => { dirty = true; });
+  canvas.addEventListener('click', replay);
+  canvas.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); replay(); } });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { setup(); dirty = true; });
+  requestAnimationFrame(frame);
+}
+main().catch(e => { console.error(e); document.body.classList.add('no-gl'); });
+</script>
+</body>
+</html>
